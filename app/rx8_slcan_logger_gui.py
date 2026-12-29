@@ -20,12 +20,19 @@ from tkinter import filedialog, messagebox, ttk
 from rx8.model import (CanFrame, TelemetryState, TelemetrySnapshot, SNAPSHOT_FIELDS,
                          snapshot_row, valid_frame)
 from rx8.recording import iter_frames, parse_slcan
+from rx8.live import capture
+from rx8.panel import FuelPanel, fuel_mode
+from rx8.obd import parse_obd
 
 try:
     import serial
     from serial.tools import list_ports
 except ImportError:
     serial = list_ports = None
+
+PASSIVE = "CAN受信のみ"
+DIAGNOSTIC = "CAN受信 ＋ OBD診断"
+SIMULATION = "OBD_simulation_20s.csv"
 
 GS_USB = "SH-C31G / gs_usb"
 SLCAN = "USB Serial / SLCAN"
@@ -106,6 +113,9 @@ class SharedState:
         self.first_ts: float | None = None
         self.last_ts: float | None = None
         self.count = 0
+        self.tx = 0
+        self.obd_rx = 0
+        self.pids = frozenset()
         self.messages: deque[str] = deque(maxlen=400)
         self.raw = tempfile.TemporaryFile(mode="w+", encoding="utf-8-sig", newline="")
         self.writer = csv.writer(self.raw)
@@ -117,7 +127,16 @@ class SharedState:
         rel = ts - self.first_ts
         if live_channel:
             self.writer.writerow([local_stamp(ts), f"{rel:.6f}", text, live_channel])
-        self.messages.append(f"{rel:11.3f}s   {text}")
+        if frame is not None:
+            if frame.channel == "tx":
+                self.tx += 1
+            elif frame.channel == "can0" and frame.can_id == 0x7E8:
+                reply = parse_obd(frame)
+                if reply is not None:
+                    self.obd_rx += 1
+                    self.pids = self.pids.union([reply[0]])
+        prefix = ("TX  " if live_channel == "tx" else "RX  ") if live_channel else ""
+        self.messages.append(f"{rel:11.3f}s   {prefix}{text}")
         self.count += 1
         self.last_ts = ts
         if frame is None or not valid_frame(frame):
@@ -240,6 +259,13 @@ class DashboardCanvas(tk.Canvas):
             ("PARK  ·  EST", display(snap.park_est), "", "0x212  /  B4.6", red if snap.park_est else cyan),
             ("TRIP  ·  EST", display(snap.trip_est_m, ".0f"), "m", "0x420  /  B1", cyan),
         ]
+        if self.app.show_obd_meter():
+            cards[1] = ("CAT  ·  B1S1", display(snap.obd_cat1_c, ".1f"), "°C", "OBD   /   3C", magenta)
+            cards[2] = ("A/F RATIO", display(snap.obd_afr, ".2f"), "", "LAMBDA  x  14.7", cyan)
+            cards[4] = ("FRONT O2", display(snap.obd_o2_front_ma, "+.3f"), "mA", "OBD   /   34", cyan)
+            if snap.obd_o2_front_ma is None and snap.obd_o2_front_v is not None:
+                cards[4] = ("FRONT O2", display(snap.obd_o2_front_v, ".3f"), "V", "OBD   /   24, 14", cyan)
+            cards[5] = ("REAR O2", display(snap.obd_o2_rear_v, ".3f"), "V", "OBD   /   15", cyan)
         for idx, (label, val, unit, note, color) in enumerate(cards):
             x0 = 0.04 if idx < 3 else 0.76
             y0 = 0.155 + 0.215 * (idx % 3)
@@ -254,9 +280,9 @@ class DashboardCanvas(tk.Canvas):
         status_y0 = h * 0.89
         self._neon_box(w * 0.04, status_y0, w * 0.96, h * 0.97,
                        outline=line_dim, fill=panel_bg, chamfer=14, width=2)
-        self.create_text(w*0.065, h*0.93, anchor="w", text=self.app.status_var.get(),
+        self.create_text(w*0.065, h*0.93, anchor="w", text=self.app.status_var.get()[:28],
                          fill=green if self.app.active else text_muted,
-                         font=("TkDefaultFont", -int(h*0.026), "bold"))
+                         font=("Yu Gothic UI", -int(min(h*0.026,w*.016)), "bold"))
         self.create_text(w*0.935, h*0.93, anchor="e", text=self.app.clock_var.get(),
                          fill=text_main, font=("Helvetica", -int(h*0.025), "bold"))
 
@@ -398,6 +424,11 @@ class TrendWindow(tk.Toplevel):
         ttk.Button(control, text="テーマ反映", command=self.apply_theme_from_control).pack(side=tk.LEFT, padx=(0, 12))
         ttk.Button(control, text="波形データCSV保存", command=self.save_decoded_csv).pack(side=tk.LEFT)
 
+        self.group = tk.StringVar(value="OBD" if app.show_obd_meter() else "走行")
+        group_box = ttk.Combobox(control, textvariable=self.group, values=("走行","OBD","燃料補正"),
+                                 width=10, state="readonly")
+        group_box.pack(side=tk.RIGHT)
+        group_box.bind("<<ComboboxSelected>>", self.switch_group)
         grid = ttk.Frame(top)
         grid.pack(fill=tk.BOTH, expand=True)
         for r in range(3):
@@ -412,8 +443,26 @@ class TrendWindow(tk.Toplevel):
         self.gear_canvas = self._make_panel(grid, 2, 0, "ギア推定", "gear", "gear")
         self.brake_canvas = self._make_panel(grid, 2, 1, "フットブレーキ", "0/1", "brake")
 
+        self._groups = {
+            "走行": (("速度","km/h","speed_kph"), ("回転数","rpm","rpm"),
+                   ("水温","°C","coolant_c"), ("吸気温推定","°C","iat_est_c"),
+                   ("ギア推定","gear","gear"), ("フットブレーキ","0/1","brake")),
+            "OBD": (("触媒 B1S1","°C","obd_cat1_c"), ("空燃比 AFR","λ × 14.7","obd_afr"),
+                    ("前側 λ","実測","obd_lambda"), ("目標 λ","指令","obd_target_lambda"),
+                    ("前側 O₂","mA","obd_o2_front_ma"), ("後側 O₂","V","obd_o2_rear_v")),
+            "燃料補正": (("短期補正候補  240 B4","%","stft_est_pct"), ("短期補正  01 06","%","obd_stft_pct"),
+                       ("長期補正候補  240 B5","%","ltft_est_pct"), ("長期補正  01 07","%","obd_ltft_pct"),
+                       ("負荷候補  240 B2","%","load_est_pct"), ("負荷  01 04","%","obd_load_pct")),
+        }
+        self.switch_group()
         self.apply_theme(self.theme_var.get())
         self.after(200, self.refresh)
+
+    def switch_group(self, event=None):
+        for i, (title, unit, key) in enumerate(self._groups[self.group.get()]):
+            canvas, _, _, color = self._canvas_map[i]
+            canvas.master.configure(text=f"{title} [{unit}]")
+            self._canvas_map[i] = (canvas, key, title, color)
 
     def _make_panel(self, parent: tk.Widget, row: int, col: int, title: str, unit: str, key: str) -> tk.Canvas:
         frame = ttk.LabelFrame(parent, text=f"{title} [{unit}]", padding=6)
@@ -517,11 +566,12 @@ class TrendWindow(tk.Toplevel):
                 points.extend([x_map(row.timestamp), y_map(value)])
         if len(points) >= 4:
             canvas.create_line(*points, fill=line_color, width=2)
+        precision = ".3f" if "lambda" in key or "o2_" in key else ".2f" if key == "obd_afr" else ".1f"
         # ラベル
-        canvas.create_text(left + 4, top + 4, anchor="nw", text=f"max {max(vals):.1f}", fill=c["muted"], font=("Consolas", 10))
-        canvas.create_text(left + 4, bottom - 2, anchor="sw", text=f"min {min(vals):.1f}", fill=c["muted"], font=("Consolas", 10))
+        canvas.create_text(left + 4, top + 4, anchor="nw", text=f"max {max(vals):{precision}}", fill=c["muted"], font=("Consolas", 10))
+        canvas.create_text(left + 4, bottom - 2, anchor="sw", text=f"min {min(vals):{precision}}", fill=c["muted"], font=("Consolas", 10))
         canvas.create_text(right - 4, bottom + 2, anchor="se", text=f"{int(span)} s", fill=c["muted"], font=("Consolas", 10))
-        canvas.create_text(right - 4, top + 4, anchor="ne", text=f"last {display(values[-1], '.1f')}", fill=c["text"], font=("Consolas", 10, "bold"))
+        canvas.create_text(right - 4, top + 4, anchor="ne", text=f"last {display(values[-1], precision)}", fill=c["text"], font=("Consolas", 10, "bold"))
 
     def _on_close(self) -> None:
         self.app.trend_window = None
@@ -534,16 +584,16 @@ class TrendWindow(tk.Toplevel):
 class RX8App:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("RX-8  /  CAN Logger   ·   Windows  v0.2.0")
-        self.root.geometry("1140x680")
-        self.root.minsize(940, 520)
+        self.root.title("RX-8  /  CAN Logger   ·   Windows  v0.3.0")
+        self.root.geometry("1140x700")
+        self.root.minsize(980, 610)
         self.root.bind("<space>", self.on_space_key)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.state = SharedState()
         self.stop_event = threading.Event()
         self.paused = threading.Event()
-        self.events: queue.SimpleQueue[tuple[str, str]] = queue.SimpleQueue()
+        self.events: queue.SimpleQueue[tuple[str, object]] = queue.SimpleQueue()
         self.reader_thread: threading.Thread | None = None
         self.saving = False
         self.serial_port = None
@@ -554,6 +604,10 @@ class RX8App:
         self.replay_click = 0.0
         self.has_unsaved = False
 
+        self.live_mode = tk.StringVar(value=PASSIVE)
+        self.session_obd = False
+        self.obd_details = "まだ測定を開始していない"
+        self.obd_note = tk.StringVar(value="USBなしで試すには「OBD模擬」を選択")
         self.adapter_var = tk.StringVar(value=GS_USB)
         self.port_var = tk.StringVar()
         self.baud_var = tk.StringVar(value="115200")
@@ -587,8 +641,10 @@ class RX8App:
         player.pack(fill=tk.X)
         self.open_button = ttk.Button(player, text="CSVを開く", command=self.choose_csv)
         self.open_button.pack(side=tk.LEFT)
-        self.demo_button = ttk.Button(player, text="30秒の模擬サンプル", command=self.start_demo)
+        self.demo_button = ttk.Button(player, text="CAN模擬 30秒", command=self.start_demo)
         self.demo_button.pack(side=tk.LEFT, padx=(6, 0))
+        self.mock_button = ttk.Button(player, text="OBD模擬", command=self.start_simulation)
+        self.mock_button.pack(side=tk.LEFT, padx=(6,0))
         self.play_button = ttk.Button(player, text="再生", command=self.toggle_play)
         self.play_button.pack(side=tk.LEFT, padx=6)
         ttk.Label(player, text="倍率").pack(side=tk.LEFT, padx=(6, 4))
@@ -598,7 +654,7 @@ class RX8App:
         self.speed_box.bind("<<ComboboxSelected>>", self._change_speed)
         ttk.Label(player, textvariable=self.source_var).pack(side=tk.LEFT, padx=(14, 0))
 
-        live = ttk.LabelFrame(outer, text="ライブ受信", padding=8)
+        live = ttk.LabelFrame(outer, text="ライブ記録  /  モード変更は停止中のみ", padding=8)
         live.pack(fill=tk.X, pady=(8, 0))
         selector = ttk.Frame(live)
         selector.pack(fill=tk.X)
@@ -606,8 +662,12 @@ class RX8App:
                                         values=(GS_USB, SLCAN), state="readonly", width=22)
         self.adapter_box.pack(side=tk.LEFT)
         self.adapter_box.bind("<<ComboboxSelected>>", lambda _: self._set_controls())
-        self.live_note = ttk.Label(selector)
-        self.live_note.pack(side=tk.LEFT, padx=12)
+        self.mode_box = ttk.Combobox(selector, textvariable=self.live_mode, values=(PASSIVE, DIAGNOSTIC),
+                                     state="readonly", width=23)
+        self.mode_box.pack(side=tk.LEFT, padx=(8,0))
+        self.mode_box.bind("<<ComboboxSelected>>", lambda _: self._set_controls())
+        self.live_note = ttk.Label(selector, font=("Yu Gothic UI", -14, "bold"))
+        self.live_note.pack(side=tk.LEFT, padx=8)
         self.start_button = ttk.Button(selector, text="ログ開始", command=self.start_logging)
         self.start_button.pack(side=tk.RIGHT)
         self.port_row = port = ttk.Frame(live)
@@ -650,14 +710,23 @@ class RX8App:
         row.pack(fill=tk.X, pady=(0, 6))
         ttk.Label(row, textvariable=self.status_var, font=("TkDefaultFont", 11, "bold")).pack(side=tk.LEFT)
         ttk.Label(row, textvariable=self.clock_var).pack(side=tk.RIGHT)
+        self.info_button = ttk.Button(row, text="PID詳細", command=self.show_diagnostics)
+        self.info_button.pack(side=tk.RIGHT, padx=8)
         self.summary_label = tk.Label(outer, anchor="w", textvariable=self.summary_var,
                                       font=("Yu Gothic UI", -16, "bold"), padx=10, pady=7)
         self.summary_label.pack(fill=tk.X)
         self.detail_label = tk.Label(outer, anchor="w", textvariable=self.detail_var,
                                      font=("Yu Gothic UI", -15), padx=10, pady=5)
         self.detail_label.pack(fill=tk.X)
-        viewer = ttk.LabelFrame(outer, text="受信プレビュー  /  表示のみ間引き・直近2,000行", padding=6)
-        viewer.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
+        self.note_label = tk.Label(outer, anchor="w", textvariable=self.obd_note,
+                                   font=("Yu Gothic UI", -14), padx=10, pady=4)
+        self.note_label.pack(fill=tk.X)
+        self.tabs = ttk.Notebook(outer)
+        self.tabs.pack(fill=tk.BOTH, expand=True, pady=(7,0))
+        self.fuel = FuelPanel(self.tabs)
+        self.tabs.add(self.fuel, text="  燃料・OBD  ")
+        viewer = ttk.Frame(self.tabs, padding=6)
+        self.tabs.add(viewer, text="  生ログ  /  直近2,000行・間引き表示  ")
         viewer.rowconfigure(0, weight=1)
         viewer.columnconfigure(0, weight=1)
         self.text = tk.Text(viewer, width=30, height=2, wrap="none", font="TkFixedFont", undo=False, state="disabled")
@@ -687,12 +756,19 @@ class RX8App:
                        selectbackground=[("readonly", panel)], selectforeground=[("readonly", c["text"])])
         self.style.map("TCheckbutton", background=[("active", panel)])
         self.style.configure("TScrollbar", background=panel)
+        self.style.configure("TNotebook", background=bg)
+        self.style.configure("TNotebook.Tab", background=bg, padding=(9,5))
+        self.style.map("TNotebook.Tab", background=[("selected", panel),("active",c["grid"])],
+                       foreground=[("selected", c["accent"]),("active",c["text"])])
+        self.note_label.configure(bg=panel, fg=c["accent2"])
+        self.fuel.theme(c)
         self.root.option_add("*TCombobox*Listbox.background", panel)
         self.root.option_add("*TCombobox*Listbox.foreground", c["text"])
         self.text.configure(bg=c["panel_bg"], fg=c["text"], selectbackground=c["accent"],
                             selectforeground=c["panel_bg"])
         self.summary_label.configure(bg=c["panel_bg"], fg=c["accent"])
         self.detail_label.configure(bg=c["panel_bg"], fg=c["text"])
+        self._set_controls()
         if self.meter_window:
             self.meter_window.apply_theme(theme)
         if self.trend_window:
@@ -714,14 +790,18 @@ class RX8App:
         playing = self.mode == "replay" and self.active
         gs = self.adapter_var.get() == GS_USB
         if gs:
-            self.live_note.configure(text="HS-CAN   500 kbps   /   Listen Only 固定")
+            diagnostic = self.live_mode.get() == DIAGNOSTIC
+            self.live_note.configure(text="500 kbps   /   Mode 01 送信あり" if diagnostic else "500 kbps   /   Listen Only",
+                                     foreground=THEMES[self.theme_var.get()]["accent3" if diagnostic else "accent2"])
             self.port_row.pack_forget()
         else:
-            self.live_note.configure(text="500 kbpsのみRX-8デコード")
+            self.live_mode.set(PASSIVE)
+            self.live_note.configure(text="500 kbpsのみ換算・OBD送信なし", foreground=THEMES[self.theme_var.get()]["muted"])
             self.port_row.pack(fill=tk.X, pady=(8, 0))
+        self.mode_box.configure(state="readonly" if idle and gs else "disabled")
         self.adapter_box.configure(state="readonly" if idle else "disabled")
         for control, enabled in (
-            (self.open_button, idle), (self.demo_button, idle), (self.start_button, idle and (gs or serial is not None)),
+            (self.open_button, idle), (self.demo_button, idle), (self.mock_button, idle), (self.start_button, idle and (gs or serial is not None)),
             (self.stop_button, self.active), (self.raw_button, idle and self.mode == "live" and self.state.count),
             (self.decoded_button, idle and self.state.rows),
             (self.play_button, playing or (idle and self.source is not None)),
@@ -751,6 +831,24 @@ class RX8App:
         self.start_replay(Path(__file__).resolve().parent.parent / "samples" / "sample_30s.csv")
         if self.mode == "replay" and self.active:
             self.open_meter_window()
+
+    def start_simulation(self):
+        self.start_replay(Path(__file__).resolve().parent.parent / "samples" / SIMULATION)
+        if self.mode == "replay" and self.active:
+            self.tabs.select(self.fuel)
+
+    def show_obd_meter(self):
+        return self.session_obd or bool(self.state.obd_rx)
+
+    def show_diagnostics(self):
+        pids = " ".join(f"{p:02X}" for p in sorted(self.state.pids)) or "なし"
+        messagebox.showinfo("OBD  /  PID 詳細",
+            self.obd_details + f"\n\n受信した PID（対応表を含む）　{pids}"
+            + f"\nログ内の TX　{self.state.tx:,} 件　／　7E8 正常応答　{self.state.obd_rx:,} 件"
+            + "\n\n前側は 34 → 24 → 14 の順に選択。14 は電圧のみ。"
+            + "\n44 は目標 λ。AFR は 34 または 24 の λ × 14.7。"
+            + "\n3C・3E は ECU が返す触媒温度。推定値の場合あり。"
+            + "\n切替はログ停止後。再生時に USB への送信は行わない。", parent=self.root)
 
     def choose_csv(self) -> None:
         name = filedialog.askopenfilename(title="CANログを開く", filetypes=[("CSV", "*.csv"), ("All", "*")])
@@ -790,20 +888,30 @@ class RX8App:
         self.stop_event.clear()
         self.paused.clear()
         self._set_controls()
+        if self.trend_window:
+            self.trend_window.group.set("OBD" if self.session_obd else "走行")
+            self.trend_window.switch_group()
         self.reader_thread = threading.Thread(target=self._run, args=(worker, *args), daemon=True)
         self.reader_thread.start()
 
     def _run(self, worker, *args) -> None:
         try:
             worker(*args)
-            self.events.put(("end", "停止中" if self.stop_event.is_set() else "CSV再生完了"))
+            if self.mode == "live":
+                done = "停止中　／　保存するログを選択" if self.state.count else "停止中"
+            else:
+                done = "停止中" if self.stop_event.is_set() else "CSV再生完了"
+            self.events.put(("end", done))
         except Exception as exc:
-            self.events.put(("end", "停止中" if self.stop_event.is_set() else f"読込エラー　{exc}"))
+            self.events.put(("end", f"記録・再生エラー　{exc}"))
 
     def start_replay(self, path: Path) -> None:
         if not self._ready():
             return
         self.source = Path(path)
+        self.session_obd = self.source.name == SIMULATION
+        self.obd_details = "模擬データ（実測値を含まない）" if self.session_obd else "CSV内の応答を換算。診断要求の送信なし。"
+        self.live_mode.set(PASSIVE)
         self.source_var.set(self.source.name)
         self.status_var.set("CSV再生中")
         self._change_speed()
@@ -837,8 +945,21 @@ class RX8App:
         if not self._ready():
             return
         if self.adapter_var.get() == GS_USB:
+            diagnostic = self.live_mode.get() == DIAGNOSTIC
+            if diagnostic and not messagebox.askokcancel(
+                    "OBD 読み出しを開始",
+                    "停車中に操作し、他の診断機器を外してから開始。\n"
+                    "SH-C31G を通常モードに切り替え、500 kbps の HS-CAN に\n"
+                    "対応 PID と現在値の読み出し要求を送信する。\n\n"
+                    "送信先 7DF ／ Mode 01 ／ 最大 10 要求毎秒\n"
+                    "停止後は「CAN受信のみ」に戻る。", default="cancel", parent=self.root):
+                return
+            self.session_obd = diagnostic
+            self.obd_details = "接続待ち"
+            if diagnostic:
+                self.tabs.select(self.fuel)
             self.status_var.set("gs_usb 接続中")
-            self._launch("live", self.gs_usb_loop)
+            self._launch("live", self.gs_usb_loop, diagnostic)
             return
         if serial is None:
             messagebox.showwarning("SLCAN", "SLCANの使用には pyserial が必要")
@@ -847,6 +968,8 @@ class RX8App:
         if not name:
             messagebox.showwarning("SLCAN", "シリアルポートを選択してね")
             return
+        self.session_obd = False
+        self.obd_details = "SLCAN　診断要求の送信なし"
         bitrate = int(self.can_bitrate_var.get())
         self.initialized = self.slcan_init_var.get()
         try:
@@ -861,14 +984,14 @@ class RX8App:
             self.close_serial()
             messagebox.showerror("開始エラー", str(exc))
 
-    def gs_usb_loop(self) -> None:
-        from rx8.gsusb_win import GsUsbListener
-        with GsUsbListener() as device:
-            self.events.put(("connected", "gs_usb   500 kbps   /   Listen Only"))
-            while not self.stop_event.is_set():
-                frame = device.recv()
-                if frame is not None:
-                    self.state.record(frame.timestamp, format_slcan(frame), frame, frame.channel)
+    def gs_usb_loop(self, diagnostic=False) -> None:
+        def record(frame):
+            self.state.record(frame.timestamp, format_slcan(frame), frame, frame.channel)
+
+        def status(title, details):
+            self.events.put(("connected", (title, details)))
+
+        capture(diagnostic, self.stop_event, record, status)
 
     def init_slcan(self, bitrate: int, listen: bool) -> None:
         port = self.serial_port
@@ -944,6 +1067,16 @@ class RX8App:
             f"舵角RAW {display(s.steering_raw)}   駆動RAW {display(s.drive_231_raw, '#04x')}"
             f"   距離推定 {display(s.trip_est_m, '.1f')} m    B6 RAW (201 / 215 / 250)"
             f"   {display(s.b6_201_raw)} / {display(s.b6_215_raw)} / {display(s.b6_250_raw)}")
+        self.fuel.update_values(s)
+        if self.mode:
+            simulation = self.mode == "replay" and self.source and self.source.name == SIMULATION
+            source = ("模擬データ・送信なし" if simulation else "CSV再生・送信なし"
+                      if self.mode == "replay" else "診断記録" if self.session_obd else "受信のみ")
+            if self.obd_details.startswith("OBD停止・"):
+                source = self.obd_details.split("　", 1)[-1].splitlines()[0][:27] + "　／　OBD停止・詳細は PID詳細"
+            self.obd_note.set(f"0x240 制御候補  {fuel_mode(s.fuel_status_est)}     短期 {display(s.stft_est_pct, '+.2f')} %"
+                              f"     長期 {display(s.ltft_est_pct, '+.2f')} %      ｜   {source}"
+                              f"     TX {self.state.tx:,}    7E8 応答 {self.state.obd_rx:,}")
         elapsed = (self.state.last_ts or 0) - (self.state.first_ts or 0)
         speed = f"×{self.speed:g}     " if self.mode == "replay" else ""
         self.clock_var.set(f"{speed}{elapsed:.1f} s   /   {self.state.count:,}")
@@ -953,10 +1086,15 @@ class RX8App:
             event, text = self.events.get()
             if event == "connected":
                 if not self.stop_event.is_set():
-                    self.status_var.set(text)
+                    self.status_var.set(text[0])
+                self.obd_details = text[1]
+                if text[0].startswith("CAN受信のみ"):
+                    self.live_mode.set(PASSIVE)
+                    self._set_controls()
                 continue
             if event == "end":
                 self.close_serial()
+                self.live_mode.set(PASSIVE)
                 self.active = False
                 self.paused.clear()
                 self.has_unsaved = self.mode == "live" and bool(self.state.count)

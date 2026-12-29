@@ -1,15 +1,41 @@
-"""SH-C31x WinUSB transport. Classic HS-CAN RX only, no bulk-out API."""
+"""SH-C31x WinUSB transport. Listen Only by default, optional Mode 01 reads.
+
+Use from one worker, alternating recv() and send_pid(). See the DSD TECH
+SH-C31G examples/README.md on queue retention, and Linux gs_usb.c for the
+classic gs_host_frame wire layout and feature bits.
+"""
 from __future__ import annotations
 
+from itertools import count
 from struct import pack, unpack, unpack_from
 import time
 from .model import CanFrame
 
 VID, PID = 0x1D50, 0x606F
-REVISIONS = {0x0200, 0x0215, 0x0217}
+TX_REVISIONS = frozenset((0x0215, 0x0217))  # v1.5+ flushes TX on MODE_RESET
+REVISIONS = TX_REVISIONS | {0x0200}
 LISTEN_ONLY = 1
+ONE_SHOT = 1 << 3
 MODE = 2
 BITRATE = 500_000
+EP_IN, EP_OUT = 0x81, 0x02
+RX_TOKEN = 0xFFFFFFFF
+OBD_ID = 0x7DF
+READ_PIDS = frozenset((0x00, 0x20, 0x40, 0x03, 0x04, 0x06, 0x07,
+                       0x14, 0x15, 0x24, 0x34, 0x3C, 0x3E, 0x44))
+_TOKENS = count()  # Keep rolling across opens: USB can still deliver a stale echo.
+
+
+class AckTimeout(TimeoutError):
+    """No matching USB transmit echo. An ECU response is a separate event."""
+
+
+def _check_endpoints(dev):
+    interface = dev.get_active_configuration()[(0, 0)]
+    bulk = {ep.bEndpointAddress for ep in interface
+            if ep.bmAttributes & 3 == 2 and ep.wMaxPacketSize == 64}
+    if not {EP_IN, EP_OUT} <= bulk:
+        raise RuntimeError("SH-C31GのUSB入出力端点を確認できない。OBD送信を中止")
 
 
 def _timing(caps: tuple[int, ...]) -> bytes:
@@ -29,10 +55,12 @@ def _parse_packet(raw, ts: float) -> CanFrame | None:
     if len(raw) not in (20, 24):
         raise ValueError(f"gs_usbのパケット長が異常 ({len(raw)} bytes)")
     echo, ident, dlc, channel, flags, _ = unpack_from("<IIBBBB", raw)
-    if echo != 0xFFFFFFFF or channel != 0:
+    if channel != 0:
         return None
     if flags & 1:
         raise RuntimeError("アダプターの受信バッファがあふれた。ログに欠測あり")
+    if echo != RX_TOKEN:
+        return None
     if dlc > 8 or flags & 2:
         raise ValueError("Classic CAN以外のデータを検出")
     extended, remote, error = (bool(ident & bit) for bit in (0x80000000, 0x40000000, 0x20000000))
@@ -44,9 +72,14 @@ def _parse_packet(raw, ts: float) -> CanFrame | None:
 
 
 class GsUsbListener:
-    def __init__(self):
+    def __init__(self, active: bool = False):
+        if type(active) is not bool:
+            raise TypeError("OBDモードの選択には真偽値が必要")
+        self._active = active
         self.device = None
         self._started = False
+        self._tx_enabled = False
+        self._pending = None
 
     def _write_control(self, req, buf):
         size = self.device.ctrl_transfer(0x41, req, 0, 0, buf, timeout=1000)
@@ -59,13 +92,20 @@ class GsUsbListener:
         if product != "SH-C31x" or int(dev.bcdDevice) not in REVISIONS:
             raise RuntimeError(f"対象外のUSB機器 {product!r} REV_{dev.bcdDevice:04X}。"
                                "SH-C31x の対応FWを確認。通常モードには切り替えない")
+        if self._active:
+            if int(dev.bcdDevice) not in TX_REVISIONS:
+                raise RuntimeError("OBD送信には SH-C31x REV_0215 / 0217 が必要。"
+                                   "REV_0200 は受信のみ対応")
+            _check_endpoints(dev)
         self._write_control(0, pack("<I", 0xBEEF))
         caps = unpack("<10I", dev.ctrl_transfer(0xC1, 4, 0, 0, 40, timeout=1000))
         timing = _timing(caps)
         self._write_control(MODE, pack("<II", 0, 0))
         self._write_control(1, timing)
         self._started = True  # a failed START transfer also needs a cleanup attempt
-        self._write_control(MODE, pack("<II", 1, LISTEN_ONLY))
+        flags = (caps[0] & ONE_SHOT) if self._active else LISTEN_ONLY
+        self._write_control(MODE, pack("<II", 1, flags))
+        self._tx_enabled = self._active
 
     def __enter__(self):
         try:
@@ -97,13 +137,51 @@ class GsUsbListener:
             raise
 
     def recv(self) -> CanFrame | None:
+        if self._pending is not None and time.monotonic() >= self._pending[2]:
+            self._tx_enabled = False
+            raise AckTimeout("0.5秒以内にUSBの送信エコーを確認できない")
         try:
-            packet = self.device.read(0x81, 64, timeout=50)
+            packet = self.device.read(EP_IN, 64, timeout=50)
         except self.usb.core.USBTimeoutError:
             return None
-        return _parse_packet(packet, time.time())
+        frame = _parse_packet(packet, time.time())
+        if frame is None and self._pending is not None:
+            # Ignore stale echoes, including ones already queued by USB during RESET.
+            token, ident, dlc, channel, flags, _ = unpack_from("<IIBBBB", packet)
+            if ((token, ident, dlc, channel) == (self._pending[0], OBD_ID, 8, 0)
+                    and not (flags & 2) and bytes(packet[12:20]) == self._pending[1]):
+                self._pending = None
+        return frame
+
+    def send_pid(self, pid: int) -> CanFrame:
+        """Queue one fixed OBD current-data request and return its TX log entry.
+
+        The caller schedules requests. Never queue behind a missing echo, retry
+        a failed USB transfer, or block the receive loop waiting for an ECU.
+        """
+        if not self._tx_enabled or self.device is None:
+            raise RuntimeError("OBD送信モードで接続されていない")
+        if type(pid) is not int or pid not in READ_PIDS:
+            raise ValueError("このPIDはOBD読取対象外")
+        if self._pending is not None:
+            self._tx_enabled = False
+            raise AckTimeout("前回のUSB送信エコーが未確認のため、次の要求を中止")
+        data = bytes((2, 1, pid, 0, 0, 0, 0, 0))
+        token = next(_TOKENS) % 10
+        wire = pack("<IIBBBB8s", token, OBD_ID, 8, 0, 0, 0, data)
+        ts = time.time()
+        self._pending = (token, data, time.monotonic() + 0.5)
+        try:
+            if self.device.write(EP_OUT, wire, timeout=50) != len(wire):
+                raise OSError("OBD要求のUSB転送が完了しなかった")
+        except Exception:
+            self._tx_enabled = False
+            raise
+        return CanFrame(ts, "tx", OBD_ID, data)
 
     def __exit__(self, exc_type, exc, traceback):
+        self._tx_enabled = False
+        self._pending = None
         if self.device is None:
             return
         try:
@@ -113,6 +191,7 @@ class GsUsbListener:
             if exc_type is None:
                 raise
         finally:
-            self.usb.util.dispose_resources(self.device)
+            dev = self.device
             self._started = False
             self.device = None
+            self.usb.util.dispose_resources(dev)

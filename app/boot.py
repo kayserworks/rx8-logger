@@ -41,10 +41,27 @@ def self_test():
     app.meter_window.refresh()
     app.trend_window.refresh()
     root.update()
+    app.state.raw.close()
+    app.state = gui.SharedState()
+    app.session_obd = True
+    app.source = BASE / "samples" / gui.SIMULATION
+    for frame in iter_frames(app.source):
+        app.state.record(frame.timestamp, gui.format_slcan(frame), frame)
+    app.paused_snapshot = app.state.rows[len(app.state.rows)//2]
+    if not (app.paused_snapshot.obd_cat1_c and app.paused_snapshot.obd_afr
+            and app.paused_snapshot.obd_o2_rear_v is not None):
+        raise RuntimeError("OBD replay self-test failed")
+    app._update_summary()
+    app.meter_window.dashboard.redraw()
+    for name in ("OBD", "燃料補正"):
+        app.trend_window.group.set(name)
+        app.trend_window.switch_group()
+        app.trend_window.refresh()
+        root.update()
     app.active = False
     app.state.raw.close()
     root.destroy()
-    print("OK - Tk, replay, meter, trend. No CAN adapter was opened.")
+    print("OK - Tk, replay, meter, trend, simulated CAN + OBD. No CAN adapter was opened.")
     return 0
 
 

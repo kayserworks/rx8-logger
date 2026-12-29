@@ -8,18 +8,18 @@ from pathlib import Path
 import sys
 import tempfile
 
-from rx8.model import Decoder, SNAPSHOT_FIELDS, compose, snapshot_row, valid_frame, EPS
+from rx8.model import Decoder, SNAPSHOT_FIELDS, compose, snapshot_row, valid_frame, EPS, PCM_REPLY
 from rx8.recording import iter_frames, recording_start
 
 
 def aligned_frames(frames, anchor=0x420):
-    """A bounded nearest-neighbour join. Never carry a stale value across a gap."""
+    """Nearest CAN samples + independently aged OBD replies at the anchor time."""
     decoder = Decoder()
     windows = {}
     pending = deque()
     last = None
 
-    def sample(stamp, own):
+    def sample(stamp, own, obd):
         keep = {anchor: (stamp, own)}
         for cid, entries in windows.items():
             if cid == anchor:
@@ -39,7 +39,7 @@ def aligned_frames(frames, anchor=0x420):
             if abs(rev_time - keep[0x231][0]) > 0.020 + EPS:
                 eligible = (e for e in windows[0x231] if abs(e[0] - stamp) <= 0.020 + EPS)
                 keep[0x231] = min(eligible, key=lambda e: abs(e[0] - rev_time))
-        return compose(stamp, keep)
+        return compose(stamp, keep, obd)
 
     for frame in frames:
         if not valid_frame(frame):
@@ -55,8 +55,12 @@ def aligned_frames(frames, anchor=0x420):
         while pending and ts - pending[0][0] > 0.050 + EPS:
             yield sample(*pending.popleft())
         values = decoder.decode(frame)
+        if frame.can_id == PCM_REPLY:
+            # OBD is sampled by PID in the decoder, never joined by CAN ID.
+            continue
         if frame.can_id == anchor:
-            pending.append((ts, values))
+            # Freeze before the CAN lookahead so no future OBD data leaks in.
+            pending.append((ts, values, decoder.obd_at(ts)))
         else:
             if frame.can_id not in windows:
                 windows[frame.can_id] = deque(maxlen=128)
