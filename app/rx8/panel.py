@@ -92,3 +92,93 @@ class FuelPanel(ttk.Frame):
             ink = self.c["muted"] if current is None else (
                 self.c["accent3"] if not key.startswith("obd_") else self.c["text"])
             value.configure(text=text, fg=ink)
+
+
+class X1Panel(ttk.Frame):
+    """One completed response per point. The chart never bridges missing replies."""
+    METRICS = (
+        ("触媒温度  B1S1", "3C", "obd_cat1_c", ".1f", "°C"),
+        ("吸入空気量", "10", "obd_maf_g_s", ".2f", "g/s"),
+        ("冷却水温", "05", "obd_coolant_c", ".0f", "°C"),
+        ("エンジン回転数", "0C", "obd_rpm", ".2f", "rpm"),
+        ("車速", "0D", "obd_speed_kph", ".0f", "km/h"),
+    )
+
+    def __init__(self, parent, save):
+        super().__init__(parent, padding=6)
+        self.status = ttk.Label(self, anchor="w", font=("Yu Gothic UI", -14, "bold"))
+        self.status.grid(row=0, column=0, columnspan=4, sticky="ew", padx=5)
+        self.save = ttk.Button(self, text="X1 CSV保存", command=save, state="disabled")
+        self.save.grid(row=0, column=4, sticky="e", padx=4)
+        self.cards = []
+        for index, (label, pid, key, fmt, unit) in enumerate(self.METRICS):
+            self.columnconfigure(index, weight=1, uniform="x1")
+            box = tk.Frame(self, padx=8, pady=4)
+            box.grid(row=1, column=index, sticky="nsew", padx=4, pady=5)
+            name = tk.Label(box, text=f"{label}   ·   {pid}", font=("Yu Gothic UI", -14), anchor="w")
+            name.pack(fill="x")
+            suffix = tk.Label(box, text=unit, font=("Consolas", -14))
+            suffix.pack(side="right", anchor="s", pady=3)
+            value = tk.Label(box, text="—", anchor="w", font=("Consolas", -26, "bold"))
+            value.pack(fill="x", expand=True)
+            self.cards.append((box, name, value, suffix))
+        self.rowconfigure(2, weight=1)
+        self.plot = tk.Canvas(self, width=1, height=60, highlightthickness=0)
+        self.plot.grid(row=2, column=0, columnspan=5, sticky="nsew", padx=4)
+        self._drawn = None
+
+    def theme(self, colors):
+        self.c = colors
+        for i, (box, name, value, suffix) in enumerate(self.cards):
+            for widget in (box, name, value, suffix):
+                widget.configure(bg=colors["panel_bg"])
+            name.configure(fg=colors["text"])
+            suffix.configure(fg=colors["muted"])
+            value.configure(fg=colors["accent3" if i == 0 else "accent"])
+        self.plot.configure(bg=colors["panel_bg"])
+        self._drawn = None
+
+    def update_values(self, readings, count, current, stopped):
+        last = readings[-1] if readings else None
+        if last is None:
+            text = "X1 の5項目応答を待機中　｜　実車では X1 を接続して「CAN受信のみ」を選択"
+        else:
+            state = "最終受信値" if stopped else "受信中" if current else "応答待ち・現在値なし"
+            text = f"X1 形式   {count:,} 件　｜　{state}　｜　触媒温度は ECU の推定値の場合あり"
+        self.status.configure(text=text)
+        for (_, _, value, _), (_, _, key, fmt, _) in zip(self.cards, self.METRICS):
+            v = getattr(last, key) if last and (stopped or current) else None
+            value.configure(text=value_of(v, fmt))
+        w, h = self.plot.winfo_width(), self.plot.winfo_height()
+        if (count, w, h, last) == self._drawn or w < 100 or h < 40:
+            return
+        self._drawn = (count, w, h, last)
+        p, c = self.plot, self.c
+        p.delete("all")
+        if not readings:
+            p.create_text(w/2, h/2, text="「X1模擬」で受信から表示までを試せます", fill=c["muted"],
+                          font=("Yu Gothic UI", -15))
+            return
+        end = last.timestamp
+        begin = end - 60
+        rows = [s for s in readings if s.timestamp >= begin]
+        low = min(s.obd_cat1_c for s in rows)
+        high = max(s.obd_cat1_c for s in rows)
+        p.create_text(12, 12, anchor="w", text=f"触媒温度  B1S1    /    直近60秒     {low:.1f} ～ {high:.1f} °C",
+                      fill=c["text"], font=("Yu Gothic UI", -13, "bold"))
+        top, bottom = 26, max(27, h-20)
+        for n in range(5):
+            x = 18 + (w-36)*n/4
+            p.create_line(x, top, x, bottom, fill=c["grid"])
+            p.create_text(x, h-9, text=f"{(n-4)*15}s", fill=c["muted"], font=("Consolas", -11))
+        prev = None
+        for s in rows:
+            x = 18 + (w-36)*(s.timestamp-begin)/60
+            y = (bottom - (bottom-top)*(s.obd_cat1_c-low)/(high-low) if high > low
+                 else (bottom+top)/2)
+            if prev and 0 <= s.timestamp-prev[0] <= .6:
+                p.create_line(prev[1], prev[2], x, y, width=2, fill=c["accent3"])
+            else:
+                p.create_oval(x-2, y-2, x+2, y+2, fill=c["accent3"], outline="")
+            prev = s.timestamp, x, y
+        p.create_oval(x-3, y-3, x+3, y+3, fill=c["accent3"], outline="")

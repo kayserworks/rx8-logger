@@ -58,10 +58,22 @@ def self_test():
         app.trend_window.switch_group()
         app.trend_window.refresh()
         root.update()
+    app.state.raw.close()
+    app.state = gui.SharedState()
+    app.source = BASE / "samples" / gui.X1_DEMO
+    for frame in iter_frames(app.source):
+        app.state.record(frame.timestamp, gui.format_slcan(frame), frame)
+    if len(app.state.x1_rows) != 40 or app.state.tx:
+        raise RuntimeError("X1 replay self-test failed")
+    app.paused_snapshot = app.state.x1_rows[-1][0]
+    app._update_summary()
+    app.meter_window.dashboard.redraw()
+    app.trend_window.refresh()
+    root.update()
     app.active = False
     app.state.raw.close()
     root.destroy()
-    print("OK - Tk, replay, meter, trend, simulated CAN + OBD. No CAN adapter was opened.")
+    print("OK - Tk, replay, meter, trend, simulated CAN + OBD + X1. No CAN adapter was opened.")
     return 0
 
 
@@ -76,7 +88,7 @@ def run():
             from tkinter.filedialog import askopenfilenames
             root = tk.Tk()
             root.withdraw()
-            paths = askopenfilenames(title="変換する生ログCSVを選択（複数可）",
+            paths = askopenfilenames(title="生ログ または X1 CSVを選択（複数可）",
                                      filetypes=[("CAN CSV", "*.csv")])
             root.destroy()
             if not paths:

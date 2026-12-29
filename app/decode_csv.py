@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 from collections import deque
 from pathlib import Path
 import sys
 import tempfile
 
-from rx8.model import Decoder, SNAPSHOT_FIELDS, compose, snapshot_row, valid_frame, EPS, PCM_REPLY
+from rx8.model import Decoder, SNAPSHOT_FIELDS, compose, snapshot_row, EPS, PCM_REPLY
 from rx8.recording import iter_frames, recording_start
 
 
@@ -19,8 +20,8 @@ def aligned_frames(frames, anchor=0x420):
     pending = deque()
     last = None
 
-    def sample(stamp, own, obd):
-        keep = {anchor: (stamp, own)}
+    def sample(stamp, own, obd, complete):
+        keep = {} if complete else {anchor: (stamp, own)}
         for cid, entries in windows.items():
             if cid == anchor:
                 continue
@@ -39,10 +40,10 @@ def aligned_frames(frames, anchor=0x420):
             if abs(rev_time - keep[0x231][0]) > 0.020 + EPS:
                 eligible = (e for e in windows[0x231] if abs(e[0] - stamp) <= 0.020 + EPS)
                 keep[0x231] = min(eligible, key=lambda e: abs(e[0] - rev_time))
-        return compose(stamp, keep, obd)
+        return compose(stamp, keep, obd, x1_complete=complete)
 
     for frame in frames:
-        if not valid_frame(frame):
+        if frame.channel != "can0" or not math.isfinite(frame.timestamp):
             continue
         ts = frame.timestamp
         if last is not None and (ts < last - 0.05 or ts > last + 0.5):
@@ -55,12 +56,17 @@ def aligned_frames(frames, anchor=0x420):
         while pending and ts - pending[0][0] > 0.050 + EPS:
             yield sample(*pending.popleft())
         values = decoder.decode(frame)
+        if not values:
+            continue
         if frame.can_id == PCM_REPLY:
-            # OBD is sampled by PID in the decoder, never joined by CAN ID.
+            # X1 summary files have no CAN anchor. In raw logs the x1 anchor
+            # emits exactly one row per complete reply, never per chunk.
+            if decoder.x1_payload and (anchor == PCM_REPLY or frame.is_x1_summary):
+                pending.append((ts, {}, decoder.obd_at(ts), True))
             continue
         if frame.can_id == anchor:
             # Freeze before the CAN lookahead so no future OBD data leaks in.
-            pending.append((ts, values, decoder.obd_at(ts)))
+            pending.append((ts, values, decoder.obd_at(ts), False))
         else:
             if frame.can_id not in windows:
                 windows[frame.can_id] = deque(maxlen=128)
@@ -89,6 +95,8 @@ def convert(src, dest, anchor=0x420):
                 count += 1
                 gears += s.gear != "--"
         if count == 0:
+            if anchor == PCM_REPLY:
+                raise ValueError("X1 形式の完全な5項目応答がない")
             raise ValueError(f"基準ID 0x{anchor:X} の有効なフレームがない")
         if sys.platform == "win32":
             tmp.rename(dest)
@@ -99,16 +107,16 @@ def convert(src, dest, anchor=0x420):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="RX-8 CAN CSV converter")
-    p.add_argument("inputs", type=Path, nargs="+", help="diCAN / raw CSV files")
-    p.add_argument("--anchor", choices=["420","201"], default="420",
-                   help="420 = temperature cadence, 201 = rpm/speed cadence")
+    p.add_argument("inputs", type=Path, nargs="+", help="diCAN / raw CAN / X1 CSV files")
+    p.add_argument("--anchor", choices=["420", "201", "x1"], type=str.lower, default="420",
+                   help="420 = temperature cadence, 201 = rpm/speed cadence, x1 = complete 5-PID replies")
     p.add_argument("--out", type=Path, help="output directory (default: beside input)")
     args = p.parse_args(argv)
     errors = 0
     for path in args.inputs:
         dest = (args.out or path.parent) / (path.stem + "_decoded_" + args.anchor + ".csv")
         try:
-            count, gears = convert(path, dest, int(args.anchor, 16))
+            count, gears = convert(path, dest, PCM_REPLY if args.anchor == "x1" else int(args.anchor, 16))
             print(f"{dest}    {count:,} rows, {gears:,} gear estimates", flush=True)
         except (ValueError, OSError, OverflowError) as exc:
             print(f"{path.name}  {exc}", file=sys.stderr)

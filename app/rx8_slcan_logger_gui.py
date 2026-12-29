@@ -18,10 +18,10 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from rx8.model import (CanFrame, TelemetryState, TelemetrySnapshot, SNAPSHOT_FIELDS,
-                         snapshot_row, valid_frame)
-from rx8.recording import iter_frames, parse_slcan
+                         snapshot_row)
+from rx8.recording import X1_HEADER, iter_frames, parse_slcan, recording_start
 from rx8.live import capture
-from rx8.panel import FuelPanel, fuel_mode
+from rx8.panel import FuelPanel, X1Panel, fuel_mode
 from rx8.obd import parse_obd
 
 try:
@@ -33,6 +33,7 @@ except ImportError:
 PASSIVE = "CAN受信のみ"
 DIAGNOSTIC = "CAN受信 ＋ OBD診断"
 SIMULATION = "OBD_simulation_20s.csv"
+X1_DEMO = "X1_simulation_12s.csv"
 
 GS_USB = "SH-C31G / gs_usb"
 SLCAN = "USB Serial / SLCAN"
@@ -82,6 +83,8 @@ THEMES = {
 # Dataclasses / helpers
 # ============================================================
 def format_slcan(frame: CanFrame) -> str:
+    if frame.is_x1_summary:
+        return "#X1  7E8  " + frame.data.hex(" ").upper()
     if frame.is_error or frame.is_fd:
         flag = "ERROR" if frame.is_error else "FD"
         return f"#{flag} {frame.can_id:X} {frame.data.hex().upper()}"
@@ -115,6 +118,8 @@ class SharedState:
         self.count = 0
         self.tx = 0
         self.obd_rx = 0
+        self.x1_rows: list[tuple[TelemetrySnapshot, bytes]] = []
+        self.summary_only = False
         self.pids = frozenset()
         self.messages: deque[str] = deque(maxlen=400)
         self.raw = tempfile.TemporaryFile(mode="w+", encoding="utf-8-sig", newline="")
@@ -125,7 +130,9 @@ class SharedState:
         if self.first_ts is None:
             self.first_ts = ts
         rel = ts - self.first_ts
-        if live_channel:
+        if frame is not None and frame.is_x1_summary:
+            self.summary_only = True
+        elif live_channel:
             self.writer.writerow([local_stamp(ts), f"{rel:.6f}", text, live_channel])
         if frame is not None:
             if frame.channel == "tx":
@@ -139,13 +146,37 @@ class SharedState:
         self.messages.append(f"{rel:11.3f}s   {prefix}{text}")
         self.count += 1
         self.last_ts = ts
-        if frame is None or not valid_frame(frame):
+        if frame is None:
             return
-        latest = self.decoder.apply_frame(frame)
-        # Sample by input time, independently of replay speed and GUI refresh.
+        event = self.decoder.ingest(frame)
+        if event is None:
+            return
+        latest, payload = event
+        # Keep every complete response, even when a CAN sample was just saved.
         with self.lock:
-            if not self.rows or ts - self.rows[-1].timestamp >= 0.099999:
+            if payload is not None:
+                self.obd_rx += 1
+                self.pids = self.pids.union((0x0C, 0x0D, 0x05, 0x10, 0x3C))
+                self.x1_rows.append((latest, payload))
+            if payload is not None or not self.rows or ts - self.rows[-1].timestamp >= 0.099999:
                 self.rows.append(latest)
+
+    def x1_recent(self):
+        with self.lock:
+            return [entry for entry, _ in self.x1_rows[-512:]], len(self.x1_rows)
+
+    def save_x1(self, path: Path) -> None:
+        """Replayable events, separate from the regular CAN snapshot export."""
+        with path.open("w", newline="", encoding="utf-8-sig") as file:
+            out = csv.writer(file)
+            out.writerow(X1_HEADER)
+            for s, data in self.x1_rows:
+                elapsed = f"{s.timestamp - self.first_ts:.6f}"
+                cat = round(s.obd_cat1_c * 10 + 400).to_bytes(2, "big")
+                out.writerow(["", local_stamp(s.timestamp), elapsed, elapsed,
+                              f"{s.obd_cat1_c:.1f}", int(s.obd_coolant_c), f"{s.obd_rpm:.2f}",
+                              int(s.obd_speed_kph), f"{s.obd_maf_g_s:.2f}",
+                              cat.hex(" ").upper(), data.hex(" ").upper()])
 
     def history(self, seconds: float | None = None) -> list[TelemetrySnapshot]:
         with self.lock:
@@ -206,12 +237,15 @@ class DashboardCanvas(tk.Canvas):
         h = max(self.winfo_height(), 520)
 
         self.create_rectangle(0, 0, w, h, fill=bg, outline="")
-        self._draw_top_bar(w, bg, line_dim, cyan2, blue, magenta, red, snap.rpm)
+        summary = self.app.state.summary_only
+        rpm = snap.obd_rpm if summary else snap.rpm
+        speed = snap.obd_speed_kph if summary else snap.speed_kph
+        self._draw_top_bar(w, bg, line_dim, cyan2, blue, magenta, red, rpm)
 
         cx = w * 0.50
         cy = h * 0.455
         radius = min(w * 0.214, h * 0.321)
-        rpm, speed, gear = snap.rpm, snap.speed_kph, snap.gear
+        gear = snap.gear
 
         for width, color in [(28, "#081521" if is_dark else "#d8e9f8"), (22, "#0b1826" if is_dark else "#e8f1f8")]:
             self.create_oval(cx-radius-width*0.25, cy-radius-width*0.25,
@@ -259,7 +293,13 @@ class DashboardCanvas(tk.Canvas):
             ("PARK  ·  EST", display(snap.park_est), "", "0x212  /  B4.6", red if snap.park_est else cyan),
             ("TRIP  ·  EST", display(snap.trip_est_m, ".0f"), "m", "0x420  /  B1", cyan),
         ]
-        if self.app.show_obd_meter():
+        if self.app.state.x1_rows:
+            cards[0] = ("COOLANT", display(snap.obd_coolant_c, ".0f"), "°C", "OBD   /   05", cyan)
+            cards[1] = ("CAT  ·  B1S1", display(snap.obd_cat1_c, ".1f"), "°C", "OBD   /   3C", magenta)
+            cards[2] = ("AIR FLOW", display(snap.obd_maf_g_s, ".2f"), "g/s", "OBD   /   10", cyan)
+            cards[4] = ("RPM", display(snap.obd_rpm, ".2f"), "rpm", "OBD   /   0C", cyan)
+            cards[5] = ("SPEED", display(snap.obd_speed_kph, ".0f"), "km/h", "OBD   /   0D", cyan)
+        elif self.app.show_obd_meter():
             cards[1] = ("CAT  ·  B1S1", display(snap.obd_cat1_c, ".1f"), "°C", "OBD   /   3C", magenta)
             cards[2] = ("A/F RATIO", display(snap.obd_afr, ".2f"), "", "LAMBDA  x  14.7", cyan)
             cards[4] = ("FRONT O2", display(snap.obd_o2_front_ma, "+.3f"), "mA", "OBD   /   34", cyan)
@@ -424,8 +464,8 @@ class TrendWindow(tk.Toplevel):
         ttk.Button(control, text="テーマ反映", command=self.apply_theme_from_control).pack(side=tk.LEFT, padx=(0, 12))
         ttk.Button(control, text="波形データCSV保存", command=self.save_decoded_csv).pack(side=tk.LEFT)
 
-        self.group = tk.StringVar(value="OBD" if app.show_obd_meter() else "走行")
-        group_box = ttk.Combobox(control, textvariable=self.group, values=("走行","OBD","燃料補正"),
+        self.group = tk.StringVar(value="X1" if app.state.x1_rows else "OBD" if app.show_obd_meter() else "走行")
+        group_box = ttk.Combobox(control, textvariable=self.group, values=("走行","X1","OBD","燃料補正"),
                                  width=10, state="readonly")
         group_box.pack(side=tk.RIGHT)
         group_box.bind("<<ComboboxSelected>>", self.switch_group)
@@ -447,6 +487,9 @@ class TrendWindow(tk.Toplevel):
             "走行": (("速度","km/h","speed_kph"), ("回転数","rpm","rpm"),
                    ("水温","°C","coolant_c"), ("吸気温推定","°C","iat_est_c"),
                    ("ギア推定","gear","gear"), ("フットブレーキ","0/1","brake")),
+            "X1": (("触媒 B1S1","°C","obd_cat1_c"), ("吸入空気量","g/s","obd_maf_g_s"),
+                   ("冷却水温","°C","obd_coolant_c"), ("回転数","rpm","obd_rpm"),
+                   ("車速","km/h","obd_speed_kph"), ("応答からの経過","ms","obd_age_10_ms")),
             "OBD": (("触媒 B1S1","°C","obd_cat1_c"), ("空燃比 AFR","λ × 14.7","obd_afr"),
                     ("前側 λ","実測","obd_lambda"), ("目標 λ","指令","obd_target_lambda"),
                     ("前側 O₂","mA","obd_o2_front_ma"), ("後側 O₂","V","obd_o2_rear_v")),
@@ -566,7 +609,7 @@ class TrendWindow(tk.Toplevel):
                 points.extend([x_map(row.timestamp), y_map(value)])
         if len(points) >= 4:
             canvas.create_line(*points, fill=line_color, width=2)
-        precision = ".3f" if "lambda" in key or "o2_" in key else ".2f" if key == "obd_afr" else ".1f"
+        precision = ".3f" if "lambda" in key or "o2_" in key else ".2f" if key in ("obd_afr", "obd_maf_g_s", "obd_rpm") else ".1f"
         # ラベル
         canvas.create_text(left + 4, top + 4, anchor="nw", text=f"max {max(vals):{precision}}", fill=c["muted"], font=("Consolas", 10))
         canvas.create_text(left + 4, bottom - 2, anchor="sw", text=f"min {min(vals):{precision}}", fill=c["muted"], font=("Consolas", 10))
@@ -584,7 +627,7 @@ class TrendWindow(tk.Toplevel):
 class RX8App:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("RX-8  /  CAN Logger   ·   Windows  v0.3.0")
+        self.root.title("RX-8  /  CAN Logger   ·   Windows  v0.3.1")
         self.root.geometry("1140x700")
         self.root.minsize(980, 610)
         self.root.bind("<space>", self.on_space_key)
@@ -601,19 +644,21 @@ class RX8App:
         self.mode = ""
         self.source: Path | None = None
         self.speed = 1.0
-        self.replay_click = 0.0
+        self.next_sample_in = 0.0
+        self.replay_time = None
+        self.x1_detected = False
         self.has_unsaved = False
 
         self.live_mode = tk.StringVar(value=PASSIVE)
         self.session_obd = False
         self.obd_details = "まだ測定を開始していない"
-        self.obd_note = tk.StringVar(value="USBなしで試すには「OBD模擬」を選択")
+        self.obd_note = tk.StringVar(value="LUFI X1 を接続するときは「CAN受信のみ」　｜　USB なしで試すには「X1模擬」")
         self.adapter_var = tk.StringVar(value=GS_USB)
         self.port_var = tk.StringVar()
         self.baud_var = tk.StringVar(value="115200")
         self.can_bitrate_var = tk.StringVar(value="500000")
         self.speed_var = tk.StringVar(value="1")
-        self.source_var = tk.StringVar(value="diCAN または生ログCSVを選択")
+        self.source_var = tk.StringVar(value="生ログ / X1 CSV を選択")
         self.status_var = tk.StringVar(value="停止中")
         self.clock_var = tk.StringVar(value="0.0 s   /   0")
         self.auto_scroll_var = tk.BooleanVar(value=True)
@@ -645,6 +690,9 @@ class RX8App:
         self.demo_button.pack(side=tk.LEFT, padx=(6, 0))
         self.mock_button = ttk.Button(player, text="OBD模擬", command=self.start_simulation)
         self.mock_button.pack(side=tk.LEFT, padx=(6,0))
+        self.x1_button = ttk.Button(player, text="X1模擬", command=lambda: self.start_replay(
+            Path(__file__).resolve().parent.parent / "samples" / X1_DEMO))
+        self.x1_button.pack(side=tk.LEFT, padx=(6,0))
         self.play_button = ttk.Button(player, text="再生", command=self.toggle_play)
         self.play_button.pack(side=tk.LEFT, padx=6)
         ttk.Label(player, text="倍率").pack(side=tk.LEFT, padx=(6, 4))
@@ -725,6 +773,8 @@ class RX8App:
         self.tabs.pack(fill=tk.BOTH, expand=True, pady=(7,0))
         self.fuel = FuelPanel(self.tabs)
         self.tabs.add(self.fuel, text="  燃料・OBD  ")
+        self.x1 = X1Panel(self.tabs, lambda: self.save_csv(True, x1=True))
+        self.tabs.add(self.x1, text="  LUFI X1  /  5項目  ")
         viewer = ttk.Frame(self.tabs, padding=6)
         self.tabs.add(viewer, text="  生ログ  /  直近2,000行・間引き表示  ")
         viewer.rowconfigure(0, weight=1)
@@ -762,6 +812,7 @@ class RX8App:
                        foreground=[("selected", c["accent"]),("active",c["text"])])
         self.note_label.configure(bg=panel, fg=c["accent2"])
         self.fuel.theme(c)
+        self.x1.theme(c)
         self.root.option_add("*TCombobox*Listbox.background", panel)
         self.root.option_add("*TCombobox*Listbox.foreground", c["text"])
         self.text.configure(bg=c["panel_bg"], fg=c["text"], selectbackground=c["accent"],
@@ -791,7 +842,7 @@ class RX8App:
         gs = self.adapter_var.get() == GS_USB
         if gs:
             diagnostic = self.live_mode.get() == DIAGNOSTIC
-            self.live_note.configure(text="500 kbps   /   Mode 01 送信あり" if diagnostic else "500 kbps   /   Listen Only",
+            self.live_note.configure(text="送信は試験中・実車で動作不良" if diagnostic else "500 kbps   /   Listen Only   ·   X1 自動検出",
                                      foreground=THEMES[self.theme_var.get()]["accent3" if diagnostic else "accent2"])
             self.port_row.pack_forget()
         else:
@@ -803,6 +854,7 @@ class RX8App:
         for control, enabled in (
             (self.open_button, idle), (self.demo_button, idle), (self.mock_button, idle), (self.start_button, idle and (gs or serial is not None)),
             (self.stop_button, self.active), (self.raw_button, idle and self.mode == "live" and self.state.count),
+            (self.x1_button, idle), (self.x1.save, idle and self.state.x1_rows),
             (self.decoded_button, idle and self.state.rows),
             (self.play_button, playing or (idle and self.source is not None)),
         ):
@@ -845,6 +897,8 @@ class RX8App:
         messagebox.showinfo("OBD  /  PID 詳細",
             self.obd_details + f"\n\n受信した PID（対応表を含む）　{pids}"
             + f"\nログ内の TX　{self.state.tx:,} 件　／　7E8 正常応答　{self.state.obd_rx:,} 件"
+            + f"\nうち X1 形式の5項目応答　{len(self.state.x1_rows):,} 件（1応答を1件と集計）"
+            + "\nX1 形式では 0C・0D・05・10・3C を取得。O₂・空燃比は含まれない。"
             + "\n\n前側は 34 → 24 → 14 の順に選択。14 は電圧のみ。"
             + "\n44 は目標 λ。AFR は 34 または 24 の λ × 14.7。"
             + "\n3C・3E は ECU が返す触媒温度。推定値の場合あり。"
@@ -881,6 +935,11 @@ class RX8App:
         new_state = SharedState()
         self.state.raw.close()
         self.state = new_state
+        self.x1_detected = False
+        self.replay_time = None
+        self.next_sample_in = 0.0
+        if self.tabs.select() == str(self.x1):
+            self.tabs.select(self.fuel)
         self.clear_display()
         self.mode = mode
         self.active = True
@@ -909,7 +968,7 @@ class RX8App:
         if not self._ready():
             return
         self.source = Path(path)
-        self.session_obd = self.source.name == SIMULATION
+        self.session_obd = self.source.name in (SIMULATION, X1_DEMO)
         self.obd_details = "模擬データ（実測値を含まない）" if self.session_obd else "CSV内の応答を換算。診断要求の送信なし。"
         self.live_mode.set(PASSIVE)
         self.source_var.set(self.source.name)
@@ -924,6 +983,9 @@ class RX8App:
         for frame in iter_frames(path):
             if first is None:
                 first = frame.timestamp
+                if frame.is_x1_summary:
+                    # Start on the first complete event but retain the original time axis.
+                    self.state.first_ts = recording_start(path)
                 previous = time.monotonic()
             target = frame.timestamp - first
             while not self.stop_event.is_set():
@@ -933,12 +995,13 @@ class RX8App:
                 if not paused:
                     elapsed += (now - previous) * speed
                 previous = now
+                self.replay_time = first + min(target, elapsed)
+                self.next_sample_in = max(0.0, target - elapsed)
                 if not paused and target <= elapsed:
                     break
                 self.stop_event.wait(.02 if paused else min(.02, (target-elapsed)/speed))
             if self.stop_event.is_set():
                 return
-            self.replay_click = time.monotonic()
             self.state.record(frame.timestamp, f"{frame.channel:<6}  {format_slcan(frame)}", frame)
 
     def start_logging(self) -> None:
@@ -948,6 +1011,8 @@ class RX8App:
             diagnostic = self.live_mode.get() == DIAGNOSTIC
             if diagnostic and not messagebox.askokcancel(
                     "OBD 読み出しを開始",
+                    "試験中の送信機能は実車で正常に動作していない。\n"
+                    "LUFI X1 との併用時はキャンセルして「CAN受信のみ」を選択。\n\n"
                     "停車中に操作し、他の診断機器を外してから開始。\n"
                     "SH-C31G を通常モードに切り替え、500 kbps の HS-CAN に\n"
                     "対応 PID と現在値の読み出し要求を送信する。\n\n"
@@ -1053,23 +1118,35 @@ class RX8App:
         if self.mode == "replay":
             if self.paused.is_set():
                 return self.paused_snapshot
-            if (time.monotonic() - self.replay_click) * self.speed > 0.5:
-                return TelemetrySnapshot()
+            return self.state.decoder.snapshot(self.replay_time)
         return self.state.decoder.snapshot()
 
     def _update_summary(self) -> None:
         s = self.snapshot()
+        summary = self.state.summary_only
+        speed_value = s.obd_speed_kph if summary else s.speed_kph
+        rpm_value = s.obd_rpm if summary else s.rpm
+        coolant = s.obd_coolant_c if summary else s.coolant_c
         self.summary_var.set(
-            f"{display(s.speed_kph, '.2f')} km/h    {display(s.rpm, '.2f')} rpm     GEAR est {s.gear}"
-            f"    水温 {display(s.coolant_c)} °C    吸気温候補 {display(s.iat_est_c)} °C"
+            f"{display(speed_value, '.2f')} km/h    {display(rpm_value, '.2f')} rpm     GEAR est {s.gear}"
+            f"    水温 {display(coolant, '.0f')} °C    吸気温候補 {display(s.iat_est_c)} °C"
             f"    ブレーキ {display(s.brake)}    駐車候補 {display(s.park_est)}")
         self.detail_var.set(
             f"舵角RAW {display(s.steering_raw)}   駆動RAW {display(s.drive_231_raw, '#04x')}"
             f"   距離推定 {display(s.trip_est_m, '.1f')} m    B6 RAW (201 / 215 / 250)"
             f"   {display(s.b6_201_raw)} / {display(s.b6_215_raw)} / {display(s.b6_250_raw)}")
         self.fuel.update_values(s)
+        readings, count = self.state.x1_recent()
+        if count and not self.x1_detected:
+            self.x1_detected = True
+            if self.tabs.select() == str(self.fuel):
+                self.tabs.select(self.x1)
+            if self.trend_window and self.trend_window.group.get() in ("走行", "OBD"):
+                self.trend_window.group.set("X1")
+                self.trend_window.switch_group()
+        self.x1.update_values(readings, count, s.obd_maf_g_s is not None, not self.active)
         if self.mode:
-            simulation = self.mode == "replay" and self.source and self.source.name == SIMULATION
+            simulation = self.mode == "replay" and self.source and self.source.name in (SIMULATION, X1_DEMO)
             source = ("模擬データ・送信なし" if simulation else "CSV再生・送信なし"
                       if self.mode == "replay" else "診断記録" if self.session_obd else "受信のみ")
             if self.obd_details.startswith("OBD停止・"):
@@ -1077,7 +1154,16 @@ class RX8App:
             self.obd_note.set(f"0x240 制御候補  {fuel_mode(s.fuel_status_est)}     短期 {display(s.stft_est_pct, '+.2f')} %"
                               f"     長期 {display(s.ltft_est_pct, '+.2f')} %      ｜   {source}"
                               f"     TX {self.state.tx:,}    7E8 応答 {self.state.obd_rx:,}")
-        elapsed = (self.state.last_ts or 0) - (self.state.first_ts or 0)
+            if count:
+                self.obd_note.set(f"{source}    ｜    X1  {count:,} 件    TX {self.state.tx:,}    "
+                                  f"触媒 B1S1  {display(s.obd_cat1_c, '.1f')} °C    "
+                                  f"吸入空気量  {display(s.obd_maf_g_s, '.2f')} g/s")
+                if summary:
+                    note = (f"次の応答まで {self.next_sample_in:.1f} 秒（記録時刻）"
+                            if self.active and self.next_sample_in > .5 else "受信完了時刻で再生")
+                    self.detail_var.set(f"X1 復元済み CSV　｜　{note}　｜　5項目のみ表示")
+        clock = self.replay_time if self.mode == "replay" else self.state.last_ts
+        elapsed = (clock or 0) - (self.state.first_ts or 0)
         speed = f"×{self.speed:g}     " if self.mode == "replay" else ""
         self.clock_var.set(f"{speed}{elapsed:.1f} s   /   {self.state.count:,}")
 
@@ -1129,14 +1215,14 @@ class RX8App:
     def save_raw_csv(self) -> None:
         self.save_csv(decoded=False)
 
-    def save_csv(self, decoded: bool) -> None:
+    def save_csv(self, decoded: bool, x1: bool = False) -> None:
         if self.active or self.saving:
             messagebox.showinfo("CSV保存", "再生または受信を停止してから保存してね")
             return
-        if (decoded and not self.state.rows) or (not decoded and self.mode != "live"):
+        if (x1 and not self.state.x1_rows) or (decoded and not self.state.rows) or (not decoded and self.mode != "live"):
             messagebox.showinfo("CSV保存", "保存対象のデータがありません")
             return
-        prefix = "decoded" if decoded else "raw"
+        prefix = "X1" if x1 else "decoded" if decoded else "raw"
         name = filedialog.asksaveasfilename(
             title="CSV保存", defaultextension=".csv", filetypes=[("CSV", "*.csv")],
             initialfile=datetime.now().strftime(prefix + "_log_%Y%m%d_%H%M%S.csv"))
@@ -1149,11 +1235,13 @@ class RX8App:
         self.saving = True
         self._set_controls()
         self.status_var.set("保存中")
-        threading.Thread(target=self._save, args=(path, decoded), daemon=True).start()
+        threading.Thread(target=self._save, args=(path, decoded, x1), daemon=True).start()
 
-    def _save(self, path: Path, decoded: bool) -> None:
+    def _save(self, path: Path, decoded: bool, x1: bool = False) -> None:
         try:
-            if decoded:
+            if x1:
+                self.state.save_x1(path)
+            elif decoded:
                 self.state.save_decoded(path)
             else:
                 self.state.save_raw(path)
@@ -1195,7 +1283,7 @@ BITRATE_MAP = {
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="RX-8 PC logger")
-    parser.add_argument("--replay", type=Path, help="diCAN or raw CAN CSV")
+    parser.add_argument("--replay", type=Path, help="diCAN, raw CAN or X1 CSV")
     parser.add_argument("--speed", choices=SPEEDS, default="1")
     parser.add_argument("--meter", action="store_true", help="Open the meter on startup")
     args = parser.parse_args()

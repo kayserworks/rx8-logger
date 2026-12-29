@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, fields
 from typing import Any
 
+from .x1 import X1Decoder, decode_payload
 from .obd import OBD_TTL, PCM_RESPONSE as PCM_REPLY, parse_obd
 
 GEAR_CENTERS = (136.14, 82.03, 55.52, 42.82, 36.05, 30.43)
@@ -27,6 +28,8 @@ class CanFrame:
     is_remote: bool = False
     is_fd: bool = False
     is_error: bool = False
+    # A validated CSV record, never a physical CAN frame.
+    is_x1_summary: bool = False
 
 
 @dataclass(frozen=True)
@@ -90,6 +93,17 @@ class TelemetrySnapshot:
     obd_age_3e_ms: float | None = None
     obd_age_44_ms: float | None = None
 
+    # The five-PID reply is kept separate from normal CAN and its own timing.
+    obd_rpm: float | None = None
+    obd_speed_kph: float | None = None
+    obd_coolant_c: float | None = None
+    obd_maf_g_s: float | None = None
+    obd_age_0c_ms: float | None = None
+    obd_age_0d_ms: float | None = None
+    obd_age_05_ms: float | None = None
+    obd_age_10_ms: float | None = None
+    x1_complete: bool = False
+
     def to_json_dict(self) -> dict[str, Any]:
         return vars(self).copy()
 
@@ -133,7 +147,8 @@ class DistanceCounter:
 
 
 def valid_frame(f: CanFrame, channel: str = "can0") -> bool:
-    if (f.channel != channel or f.is_extended or f.is_remote or f.is_fd or f.is_error
+    """Standalone signals only. Use Decoder.decode for stream reassembly."""
+    if (f.channel != channel or f.is_x1_summary or f.is_extended or f.is_remote or f.is_fd or f.is_error
             or not math.isfinite(f.timestamp)):
         return False
     if f.can_id == PCM_REPLY:
@@ -147,6 +162,8 @@ class Decoder:
     def __init__(self):
         self.counters = {0x420: DistanceCounter(), 0x4C0: DistanceCounter()}
         self._obd: dict[int, tuple[float, dict]] = {}
+        self._x1 = X1Decoder()
+        self.x1_payload: bytes | None = None
 
     def obd_at(self, ts: float) -> dict:
         """Last available reply per PID, with age measured in capture time."""
@@ -162,9 +179,25 @@ class Decoder:
                 result[f"obd_age_{pid:02x}_ms"] = round(1000 * dt, 3)
         return result
 
-    def decode(self, f: CanFrame) -> dict:
-        """Expects valid_frame(f, selected_channel) to be true."""
+    def decode(self, f: CanFrame, channel: str = "can0") -> dict:
+        """Consume a stream in order, including errors and partial ISO-TP frames."""
+        self.x1_payload = None
+        if f.channel != channel or f.channel == "tx":
+            return {}
         cid, b = f.can_id, f.data
+        if f.is_x1_summary:
+            self._x1.reset()
+            if (cid != PCM_REPLY or not math.isfinite(f.timestamp) or f.is_error
+                    or f.is_extended or f.is_remote or f.is_fd):
+                return {}
+            group = decode_payload(b)
+        else:
+            group = self._x1.feed(f)
+        if group:
+            self.x1_payload = b if f.is_x1_summary else self._x1.last_payload
+            for pid, values in group.items():
+                self._obd[pid] = f.timestamp, values
+            return {k: v for values in group.values() for k, v in values.items()}
         if cid == PCM_REPLY:
             decoded = parse_obd(f)
             if not decoded or not decoded[1]:
@@ -174,6 +207,8 @@ class Decoder:
             self._obd.pop(pid, None)
             self._obd[pid] = f.timestamp, values
             return values.copy()
+        if not valid_frame(f, channel):
+            return {}
         if cid == 0x201:
             v = b[4] * 256 + b[5]
             return dict(rpm=(b[0] * 256 + b[1]) / 4,
@@ -220,7 +255,7 @@ class Decoder:
 
 
 def compose(ts: float, selected: dict[int, tuple[float, dict]],
-            obd: dict | None = None) -> TelemetrySnapshot:
+            obd: dict | None = None, *, x1_complete=False) -> TelemetrySnapshot:
     values = dict(obd) if obd else {}
     for _, decoded in selected.values():
         values.update(decoded)
@@ -228,7 +263,7 @@ def compose(ts: float, selected: dict[int, tuple[float, dict]],
         values["gear"] = estimate_gear(values["rpm"], values["speed_kph"],
                                        values["drive_231_raw"],
                                        selected[0x201][0] - selected[0x231][0])
-    return TelemetrySnapshot(timestamp=ts, **values)
+    return TelemetrySnapshot(timestamp=ts, x1_complete=x1_complete, **values)
 
 
 class TelemetryState:
@@ -245,26 +280,38 @@ class TelemetryState:
             self._signals: dict[int, tuple[float, dict]] = {}
             self._updated = None
 
-    def apply_frame(self, frame: CanFrame) -> TelemetrySnapshot:
+    def ingest(self, frame: CanFrame) -> tuple[TelemetrySnapshot, bytes | None] | None:
+        """Return an update only for complete data. Preserve the exact X1 payload."""
         with self._lock:
-            if not valid_frame(frame, self.decode_channel):
-                return self.snapshot()
+            if frame.channel != self.decode_channel:
+                return None
             ts = frame.timestamp
             if self._updated is not None and ts < self._latest.timestamp - 0.05:
-                self._signals.clear()
-                self._decoder = Decoder()
-            decoded = self._decoder.decode(frame)
+                self.reset()
+            decoded = self._decoder.decode(frame, self.decode_channel)
+            if not decoded:
+                return None
             if frame.can_id != PCM_REPLY:
                 self._signals[frame.can_id] = ts, decoded
             self._signals = {i: entry for i, entry in self._signals.items()
                              if -0.05 <= ts - entry[0] <= (0.5 if i in SLOW else 0.2)}
-            self._latest = compose(ts, self._signals, self._decoder.obd_at(ts))
+            payload = self._decoder.x1_payload
+            self._latest = compose(ts, self._signals, self._decoder.obd_at(ts),
+                                   x1_complete=payload is not None)
             self._updated = time.monotonic()
-            return self._latest
+            return self._latest, payload
 
-    def snapshot(self) -> TelemetrySnapshot:
+    def apply_frame(self, frame: CanFrame) -> TelemetrySnapshot:
+        event = self.ingest(frame)
+        return event[0] if event else self.snapshot(frame.timestamp if frame.channel == self.decode_channel else None)
+
+    def snapshot(self, playback_time: float | None = None) -> TelemetrySnapshot:
         with self._lock:
-            if self._updated is None or time.monotonic() - self._updated > 0.5:
+            # A slow replay must age values on the recording clock, not wall time.
+            if self._updated is None:
+                return TelemetrySnapshot()
+            age = (time.monotonic() - self._updated if playback_time is None
+                   else playback_time - self._latest.timestamp)
+            if age > 0.5:
                 return TelemetrySnapshot(timestamp=self._latest.timestamp)
             return self._latest
-
