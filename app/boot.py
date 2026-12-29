@@ -1,0 +1,82 @@
+"""Entry point for the portable Windows launcher and command files."""
+import os
+from pathlib import Path
+import sys
+import traceback
+
+HERE = Path(__file__).resolve().parent
+BASE = HERE.parent
+sys.path.insert(0, str(HERE))
+if sys.platform == "win32" and (BASE / "runtime/tcl").is_dir():
+    for var, name in (("TCL_LIBRARY", "tcl8.6"), ("TK_LIBRARY", "tk8.6")):
+        os.environ[var] = str(BASE / "runtime/tcl" / name)
+
+
+def self_test():
+    import unittest
+    import tkinter
+    import serial
+    import libusb_package
+    import rx8_slcan_logger_gui as gui
+    from rx8.recording import iter_frames
+    from rx8.model import TelemetryState
+    print("Python", sys.version)
+    if libusb_package.get_libusb1_backend() is None:
+        raise RuntimeError("libusb DLL unavailable")
+    print("pySerial, PyUSB and libusb loaded")
+    suite = unittest.defaultTestLoader.discover(str(HERE / "tests"))
+    if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
+        return 1
+    root = tkinter.Tk()
+    root.withdraw()
+    app = gui.RX8App(root)
+    app.open_meter_window()
+    app.open_trend_window()
+    app.mode = "replay"
+    app.active = True
+    app.paused.set()
+    for frame in iter_frames(BASE / "samples/sample_30s.csv"):
+        app.state.record(frame.timestamp, gui.format_slcan(frame), frame)
+    app.paused_snapshot = app.state.rows[len(app.state.rows)//2]
+    app.meter_window.refresh()
+    app.trend_window.refresh()
+    root.update()
+    app.active = False
+    app.state.raw.close()
+    root.destroy()
+    print("OK - Tk, replay, meter, trend. No CAN adapter was opened.")
+    return 0
+
+
+def run():
+    if sys.argv[1:2] == ["--self-test"]:
+        return self_test()
+    if sys.argv[1:2] == ["--convert"]:
+        import decode_csv
+        paths = sys.argv[2:]
+        if not paths:
+            import tkinter as tk
+            from tkinter.filedialog import askopenfilenames
+            root = tk.Tk()
+            root.withdraw()
+            paths = askopenfilenames(title="変換する生ログCSVを選択（複数可）",
+                                     filetypes=[("CAN CSV", "*.csv")])
+            root.destroy()
+            if not paths:
+                return 0
+        return decode_csv.main(paths)
+    from rx8_slcan_logger_gui import main
+    main()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(run())
+    except Exception:
+        if sys.stderr is not None:
+            traceback.print_exc()
+        elif sys.platform == "win32":
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, traceback.format_exc()[-1500:], "RX-8 Logger", 0x10)
+        raise SystemExit(2)

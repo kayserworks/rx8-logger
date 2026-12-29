@@ -1,0 +1,17 @@
+RX-8 Logger v0.2.0 Windows x64
+
+CPython 3.12.16 x86-64, Windows standalone runtime via uv / python-build-standalone.
+https://github.com/astral-sh/python-build-standalone
+See runtime/LICENSE.txt and runtime/tcl/tk8.6/license.terms.
+Runtime subset for distribution. The installer, package management utilities,
+development headers and some test components are not included.
+
+The following dependencies are installed in runtime/Lib/site-packages.
+- pySerial 3.5. See docs/pySerial_LICENSE.txt.
+- pyusb 1.3.1. See pyusb-1.3.1.dist-info/LICENSE.
+- importlib_resources 7.1.0. See importlib_resources-7.1.0.dist-info/licenses.
+- libusb-package 1.0.30.1. See libusb_package-1.0.30.1.dist-info/licenses.
+- libusb-1.0.dll is dynamically loaded, unmodified and replaceable.
+  libusb 1.0.30. See LGPL-2.1.txt and libusb-1.0.30.tar.bz2 in docs.
+  https://github.com/libusb/libusb/releases/tag/v1.0.30
+  https://github.com/pyocd/libusb-package
